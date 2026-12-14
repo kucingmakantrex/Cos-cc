@@ -21,7 +21,6 @@ jobs:
           unzip -o src/app/build/outputs/apk/debug/*.apk 'classes*.dex' -d blur
           cp iControlCenter.apk merge/base.apk
           cd merge
-          # dex tambahan diberi nomor lanjutan (classes3.dex, dst)
           n=$(unzip -Z1 base.apk | grep -c '^classes[0-9]*\.dex$')
           for f in ../blur/classes*.dex; do
             n=$((n+1))
@@ -32,10 +31,11 @@ jobs:
           zip base.apk classes*.dex assets/xposed_init
           BT="$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)"
           "$BT/zipalign" -p -f 4 base.apk ../iControlCenter-LiveBlur.apk
-          "$BT/apksigner" sign --ks ~/.android/debug.keystore --ks-pass pass:android ../iControlCenter-LiveBlur.apk
+          keytool -genkeypair -keystore ../key.jks -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Ryo"
+          "$BT/apksigner" sign --ks ../key.jks --ks-pass pass:android ../iControlCenter-LiveBlur.apk
           "$BT/apksigner" verify ../iControlCenter-LiveBlur.apk
       - uses: actions/upload-artifact@v4
         with:
           name: iControlCenter-LiveBlur
           path: iControlCenter-LiveBlur.apk
-          
