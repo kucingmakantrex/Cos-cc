@@ -1,78 +1,41 @@
-name: Build ColorCC HiOS
-on:
-  push:
-  workflow_dispatch:
-
+name: Build iControlCenter LiveBlur
+on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Ekstrak proyek penghubung
-        run: |
-          ZIP=$(ls colorcc-hios*.zip | head -n 1)
-          [ -n "$ZIP" ] || { echo "Upload colorcc-hios.zip ke root repo"; exit 1; }
-          mkdir -p src_extracted
-          unzip -q -o "$ZIP" -d src_extracted
-          SETTINGS=$(find src_extracted -name settings.gradle | head -n 1)
-          [ -n "$SETTINGS" ] || { echo "settings.gradle tidak ada di zip"; exit 1; }
-          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.7
-
-      - name: Build penghubung
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleRelease --no-daemon
-
-      - name: Gabungkan ke ColorCC.apk
+          gradle-version: '8.7'
+      - run: unzip -o LiveBlur.zip -d src
+      - run: gradle -p src assembleDebug
+      - name: Gabungkan ke iControlCenter.apk
         run: |
           set -e
-          ORIG=$(ls ColorCC*.apk | head -n 1)
-          [ -n "$ORIG" ] || { echo "Upload ColorCC.apk (asli) ke root repo"; exit 1; }
-          echo "APK asli: $ORIG"
-
-          GLUE_APK=$(ls $PROJECT_DIR/app/build/outputs/apk/release/*.apk | head -n 1)
-          mkdir -p work && cd work
-          cp "../$ORIG" merged.apk
-
-          # dex penghubung -> classes2.dex
-          unzip -o -q "../$GLUE_APK" classes.dex -d glue
-          cp glue/classes.dex classes2.dex
-
-          # xposed_init: hanya penghubung HiOS (Hook One UI milik ColorCC tidak dijalankan)
-          mkdir -p xi/assets
-          echo "dev.colorcc.hios.HiosEntry" > xi/assets/xposed_init
-
-          # hapus tanda tangan lama, tambahkan dex dan xposed_init baru
-          zip -q -d merged.apk 'META-INF/*' || true
-          zip -q merged.apk classes2.dex
-          (cd xi && zip -q ../merged.apk assets/xposed_init)
-
-          # align + tanda tangan ulang
-          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
-          $BT/zipalign -p -f 4 merged.apk aligned.apk
-          keytool -genkeypair -keystore ks.jks -storepass android -keypass android \
-            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ColorCCHiOS"
-          $BT/apksigner sign --ks ks.jks --ks-pass pass:android --key-pass pass:android \
-            --v1-signing-enabled true --v2-signing-enabled true \
-            --out ../ColorCC-HiOS.apk aligned.apk
-          $BT/apksigner verify ../ColorCC-HiOS.apk
-
-          echo "--- isi xposed_init:"
-          unzip -p ../ColorCC-HiOS.apk assets/xposed_init
-          echo "--- dex:"
-          unzip -l ../ColorCC-HiOS.apk | grep classes
-
+          mkdir blur merge
+          unzip -o src/app/build/outputs/apk/debug/*.apk 'classes*.dex' -d blur
+          cp iControlCenter.apk merge/base.apk
+          cd merge
+          # dex tambahan diberi nomor lanjutan (classes3.dex, dst)
+          n=$(unzip -Z1 base.apk | grep -c '^classes[0-9]*\.dex$')
+          for f in ../blur/classes*.dex; do
+            n=$((n+1))
+            cp "$f" "classes$n.dex"
+          done
+          unzip -o base.apk assets/xposed_init
+          echo dev.ryo.liveblur.Hook >> assets/xposed_init
+          zip base.apk classes*.dex assets/xposed_init
+          BT="$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)"
+          "$BT/zipalign" -p -f 4 base.apk ../iControlCenter-LiveBlur.apk
+          "$BT/apksigner" sign --ks ~/.android/debug.keystore --ks-pass pass:android ../iControlCenter-LiveBlur.apk
+          "$BT/apksigner" verify ../iControlCenter-LiveBlur.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: ColorCC-HiOS
-          path: ColorCC-HiOS.apk
+          name: iControlCenter-LiveBlur
+          path: iControlCenter-LiveBlur.apk
           
