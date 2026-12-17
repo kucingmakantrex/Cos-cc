@@ -11,31 +11,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ekstrak zip proyek
+      # Kalau ada LockClockWidget*.zip di repo, ekstrak dulu lalu build dari hasil ekstraknya.
+      # Kalau tidak ada, build langsung dari isi repo (proyek sudah diekstrak).
+      - name: Ekstrak ZIP proyek
         run: |
-          set -e
-          mkdir -p _src
-          shopt -s nullglob
-          zips=(*.zip)
-          if [ ${#zips[@]} -gt 0 ]; then
-            for z in "${zips[@]}"; do
-              echo "Ekstrak $z"
-              unzip -q -o "$z" -d _src
-            done
+          ZIP=$(find . -maxdepth 2 -iname 'LockClockWidget*.zip' | head -1)
+          if [ -n "$ZIP" ]; then
+            echo "Mengekstrak: $ZIP"
+            rm -rf _src && mkdir -p _src
+            unzip -q "$ZIP" -d _src
+            SETTINGS=$(find _src -maxdepth 3 -name settings.gradle.kts | head -1)
+            if [ -z "$SETTINGS" ]; then
+              echo "settings.gradle.kts tidak ditemukan di dalam ZIP"; exit 1
+            fi
+            PROJ=$(dirname "$SETTINGS")
           else
-            echo "Tidak ada zip, pakai isi repo langsung"
-            rsync -a --exclude=_src --exclude=.git ./ _src/
+            PROJ=.
           fi
+          echo "Folder proyek: $PROJ"
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
 
-      - name: Cari root proyek
-        id: find
-        run: |
-          f=$(find _src -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/__MACOSX/*' | head -n1)
-          if [ -z "$f" ]; then
-            echo "settings.gradle(.kts) tidak ditemukan"
-            exit 1
-          fi
-          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+      - name: Cek file font ada
+        working-directory: ${{ env.PROJ }}
+        run: test -f app/src/main/assets/fonts/Transsion-Infinix.ttf
 
       - uses: actions/setup-java@v4
         with:
@@ -48,19 +46,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
+          build-root-directory: ${{ env.PROJ }}
 
       - name: Build debug APK
-        working-directory: ${{ steps.find.outputs.dir }}
-        run: |
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon
-          else
-            gradle assembleDebug --no-daemon
-          fi
+        working-directory: ${{ env.PROJ }}
+        run: gradle assembleDebug --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:
           name: LockClockWidget-debug
-          path: _src/**/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
           
