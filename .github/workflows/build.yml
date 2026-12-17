@@ -1,41 +1,65 @@
-name: Build iControlCenter LiveBlur
-on: [push, workflow_dispatch]
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ekstrak zip proyek
+        run: |
+          set -e
+          mkdir -p _src
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -gt 0 ]; then
+            for z in "${zips[@]}"; do
+              echo "Ekstrak $z"
+              unzip -q -o "$z" -d _src
+            done
+          else
+            echo "Tidak ada zip, pakai isi repo langsung"
+            rsync -a --exclude=_src --exclude=.git ./ _src/
+          fi
+
+      - name: Cari root proyek
+        id: find
+        run: |
+          f=$(find _src -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/__MACOSX/*' | head -n1)
+          if [ -z "$f" ]; then
+            echo "settings.gradle(.kts) tidak ditemukan"
+            exit 1
+          fi
+          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
-      - run: unzip -o LiveBlur.zip -d src
-      - run: gradle -p src assembleDebug
-      - name: Gabungkan ke iControlCenter.apk
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        working-directory: ${{ steps.find.outputs.dir }}
         run: |
-          set -e
-          mkdir blur merge
-          unzip -o src/app/build/outputs/apk/debug/*.apk 'classes*.dex' -d blur
-          cp iControlCenter.apk merge/base.apk
-          cd merge
-          n=$(unzip -Z1 base.apk | grep -c '^classes[0-9]*\.dex$')
-          for f in ../blur/classes*.dex; do
-            n=$((n+1))
-            cp "$f" "classes$n.dex"
-          done
-          unzip -o base.apk assets/xposed_init
-          echo dev.ryo.liveblur.Hook >> assets/xposed_init
-          zip base.apk classes*.dex assets/xposed_init
-          BT="$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)"
-          "$BT/zipalign" -p -f 4 base.apk ../iControlCenter-LiveBlur.apk
-          keytool -genkeypair -keystore ../key.jks -storepass android -keypass android \
-            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Ryo"
-          "$BT/apksigner" sign --ks ../key.jks --ks-pass pass:android ../iControlCenter-LiveBlur.apk
-          "$BT/apksigner" verify ../iControlCenter-LiveBlur.apk
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
-          name: iControlCenter-LiveBlur
-          path: iControlCenter-LiveBlur.apk
+          name: LockClockWidget-debug
+          path: _src/**/build/outputs/apk/debug/*.apk
+          
