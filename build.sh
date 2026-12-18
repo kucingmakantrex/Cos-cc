@@ -77,9 +77,11 @@ printf 'dev.colorcc.HiosEntry\n' > build/apk/assets/xposed_init
 
 # 5. align and sign
 "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
-keytool -genkeypair -keystore build/signing.jks -storepass colorcc -keypass colorcc \
-  -alias colorcc -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ColorCC HiOS"
-"$BT/apksigner" sign --ks build/signing.jks --ks-pass pass:colorcc --key-pass pass:colorcc \
+if [ ! -f signing.jks ]; then
+  keytool -genkeypair -keystore signing.jks -storepass colorcc -keypass colorcc \
+    -alias colorcc -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ColorCC HiOS"
+fi
+"$BT/apksigner" sign --ks signing.jks --ks-pass pass:colorcc --key-pass pass:colorcc \
   --out build/ColorCC-HiOS.apk build/aligned.apk
 "$BT/apksigner" verify build/ColorCC-HiOS.apk
 echo "built: build/ColorCC-HiOS.apk"
