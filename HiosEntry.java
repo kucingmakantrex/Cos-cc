@@ -2,6 +2,7 @@ package dev.colorcc;
 
 import android.content.Context;
 import android.content.res.Resources;
+import android.os.Looper;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -15,6 +16,8 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 
 /**
@@ -36,6 +39,15 @@ public class HiosEntry implements IXposedHookLoadPackage {
     private static final HiosAdapter ADAPTER = new HiosAdapter();
     private static final HiosHost HOST = new HiosHost();
 
+    /** Standard SystemUI tile names offered in the editor when HiOS resources are missing. */
+    private static final String[] EXTRA_SPECS = {
+        "airplane", "flashlight", "dnd", "rotation", "battery", "saver", "night", "dark",
+        "location", "hotspot", "cast", "colorinversion", "color_correction", "reduce_brightness",
+        "nfc", "alarm", "work", "controls", "wallet", "qr_code_scanner", "onehanded",
+        "font_scaling", "mictoggle", "cameratoggle", "screenrecord", "dream", "hearing_devices"
+    };
+
+    private static boolean catalogLogged;
     private static boolean hiosInstalled;
     private static boolean firstExpansionLogged;
     private static WeakReference<ViewGroup> root = new WeakReference<ViewGroup>(null);
@@ -110,6 +122,37 @@ public class HiosEntry implements IXposedHookLoadPackage {
                 }
             }
         });
+
+        // The "add tiles" list in edit mode is built from SystemUI string resources.
+        // HiOS ships those trimmed, so the list came out empty. Top it up with the
+        // standard tile names; the editor still drops any that cannot be created.
+        try {
+            Class<?> editor = Class.forName("dev.colorcc.Panel$Editor", false, HiosEntry.class.getClassLoader());
+            XposedBridge.hookAllMethods(editor, "candidates", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object res = param.getResult();
+                        if (!(res instanceof List)) return;
+                        @SuppressWarnings("unchecked")
+                        List<Object> list = (List<Object>) res;
+                        int fromSystemUi = list.size();
+                        for (String spec : EXTRA_SPECS) {
+                            if (!list.contains(spec)) list.add(spec);
+                        }
+                        if (!catalogLogged) {
+                            catalogLogged = true;
+                            log("tile catalog: " + fromSystemUi + " from SystemUI, "
+                                    + (list.size() - fromSystemUi) + " added by ColorCC");
+                        }
+                    } catch (Throwable t) {
+                        log("catalog: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            log("catalog hook not installed: " + t);
+        }
 
         // Let our panel receive touches once the shade is open (same idea as iControlCenter).
         try {
@@ -321,9 +364,18 @@ final class HiosAdapter {
  * Stands in for Samsung's QSHostAdapter on HiOS. Panel calls these methods by
  * name, so the names and argument types must stay as they are. Everything is
  * forwarded to the AOSP CurrentTilesInteractor that HiOS SystemUI ships.
+ *
+ * HiOS draws Wi-Fi and mobile data in its own cards, so they are not in the
+ * current tile list. getTiles() adds them (created once, then reused) so
+ * Panel can fill its Wi-Fi, Bluetooth and SIM cards.
  */
 final class HiosHost {
     private static final String TILE_SPEC = "com.android.systemui.qs.pipeline.shared.TileSpec";
+    private static final int MAX_TRIES = 4;
+    /** Specs tried, in order, for card kind 1 (Wi-Fi), 2 (Bluetooth), 3 (mobile data). */
+    private static final String[][] KIND_SPECS = {
+        {}, {"wifi", "internet"}, {"bt"}, {"cell", "mobile_data"}
+    };
 
     /** Panel reads this field by name, then calls getTileBySpecString on it. */
     public final Lookup interactor = new Lookup(this);
@@ -331,13 +383,38 @@ final class HiosHost {
     private volatile Object real;
     private volatile ClassLoader loader;
     private int lastCount = -1;
+    private final HashMap<Integer, Object> extra = new HashMap<Integer, Object>();
+    private final int[] tries = new int[4];
+    private final HashSet<String> failed = new HashSet<String>();
 
     void bind(Object realInteractor, ClassLoader cl) {
         real = realInteractor;
         loader = cl;
+        synchronized (this) {
+            extra.clear();
+            for (int i = 0; i < tries.length; i++) tries[i] = 0;
+        }
     }
 
-    public Collection<Object> getTiles() {
+    /** Same grouping as ColorCC's Logic.kind. */
+    static int kindOf(String spec) {
+        if (spec == null) return 0;
+        if ("wifi".equalsIgnoreCase(spec) || "internet".equalsIgnoreCase(spec)) return 1;
+        if ("bt".equalsIgnoreCase(spec) || "Bluetooth".equalsIgnoreCase(spec)) return 2;
+        if ("cell".equalsIgnoreCase(spec) || "cellular".equalsIgnoreCase(spec)
+                || "mobile_data".equalsIgnoreCase(spec) || "MobileData".equalsIgnoreCase(spec)) return 3;
+        return 0;
+    }
+
+    /** Samsung-style names that Panel may ask for, mapped to AOSP spec strings. */
+    private static String alias(String spec) {
+        if ("Wifi".equals(spec)) return "wifi";
+        if ("Bluetooth".equals(spec)) return "bt";
+        if ("MobileData".equals(spec) || "Cellular".equals(spec)) return "cell";
+        return spec;
+    }
+
+    private ArrayList<Object> realTiles() {
         ArrayList<Object> out = new ArrayList<Object>();
         Object r = real;
         if (r == null) return out;
@@ -346,6 +423,54 @@ final class HiosHost {
             if (v instanceof Collection) out.addAll((Collection<?>) v);
         } catch (Throwable t) {
             HiosEntry.log("getTiles: " + t);
+        }
+        return out;
+    }
+
+    private static boolean hasKind(List<Object> tiles, int kind) {
+        for (Object tile : tiles) {
+            try {
+                Object s = HiosEntry.call(tile, "getTileSpec");
+                if (s instanceof String && kindOf((String) s) == kind) return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    /** Creates the missing Wi-Fi / Bluetooth / data tile once and keeps it. */
+    private synchronized Object makeKind(int kind) {
+        Object have = extra.get(Integer.valueOf(kind));
+        if (have != null) return have;
+        if (tries[kind] >= MAX_TRIES) return null;
+        tries[kind]++;
+        for (String spec : KIND_SPECS[kind]) {
+            Object tile = createTile(spec);
+            if (tile != null) {
+                extra.put(Integer.valueOf(kind), tile);
+                HiosEntry.log("added missing '" + spec + "' tile for card kind " + kind);
+                return tile;
+            }
+        }
+        if (tries[kind] >= MAX_TRIES) {
+            HiosEntry.log("gave up creating a tile for card kind " + kind + " (see createTile lines above)");
+        }
+        return null;
+    }
+
+    public Collection<Object> getTiles() {
+        ArrayList<Object> out = realTiles();
+        if (!out.isEmpty()) {
+            boolean mainThread = Looper.myLooper() == Looper.getMainLooper();
+            for (int kind = 1; kind <= 3; kind++) {
+                if (hasKind(out, kind)) continue;
+                Object t;
+                synchronized (this) {
+                    t = extra.get(Integer.valueOf(kind));
+                }
+                if (t == null && mainThread) t = makeKind(kind);
+                if (t != null) out.add(t);
+            }
         }
         if (out.size() != lastCount) {
             lastCount = out.size();
@@ -367,100 +492,4 @@ final class HiosHost {
         if (r == null) return out;
         try {
             Object v = HiosEntry.call(r, "getCurrentTilesSpecs");
-            if (v instanceof Collection) out.addAll((Collection<?>) v);
-        } catch (Throwable t) {
-            HiosEntry.log("getSpecs: " + t);
-        }
-        return out;
-    }
-
-    public Object createTile(String spec) {
-        Object r = real;
-        if (r == null) return null;
-        try {
-            Object ts = toSpec(spec);
-            if (ts == null) return null;
-            return HiosEntry.call(r, "createTileSync", ts);
-        } catch (Throwable t) {
-            HiosEntry.log("createTile " + spec + ": " + t);
-            return null;
-        }
-    }
-
-    public void changeTilesByUser(List<?> before, List<?> after) {
-        Object r = real;
-        if (r == null) return;
-        try {
-            ArrayList<Object> specs = new ArrayList<Object>();
-            for (Object o : after) {
-                Object ts = toSpec(String.valueOf(o));
-                if (ts != null) specs.add(ts);
-            }
-            HiosEntry.call(r, "setTiles", specs);
-        } catch (Throwable t) {
-            HiosEntry.log("changeTilesByUser: " + t);
-        }
-    }
-
-    public boolean isAvailableCustomTile(String spec) {
-        return true;
-    }
-
-    public List<Object> getDefaultTileList() {
-        ArrayList<Object> out = new ArrayList<Object>();
-        try {
-            View root = HiosEntry.rootView();
-            if (root == null) return out;
-            Context ctx = root.getContext();
-            Resources res = ctx.getResources();
-            int id = res.getIdentifier("quick_settings_tiles_default", "string", HiosEntry.SUI);
-            if (id != 0) {
-                for (String s : res.getString(id).split(",")) {
-                    s = s.trim();
-                    if (!s.isEmpty()) out.add(s);
-                }
-            }
-        } catch (Throwable t) {
-            HiosEntry.log("getDefaultTileList: " + t);
-        }
-        return out;
-    }
-
-    /** Returns a TileSpec for the string, or null when SystemUI calls it invalid. */
-    private Object toSpec(String spec) throws Exception {
-        Class<?> c = Class.forName(TILE_SPEC, false, loader);
-        Object result = null;
-        try {
-            Method m = c.getMethod("create", String.class);
-            if (Modifier.isStatic(m.getModifiers())) result = m.invoke(null, spec);
-        } catch (NoSuchMethodException ignored) {
-        }
-        if (result == null) {
-            Object companion = c.getField("Companion").get(null);
-            Method m = companion.getClass().getMethod("create", String.class);
-            result = m.invoke(companion, spec);
-        }
-        if (result != null && "Invalid".equals(result.getClass().getSimpleName())) return null;
-        return result;
-    }
-
-    public static final class Lookup {
-        private final HiosHost owner;
-
-        Lookup(HiosHost owner) {
-            this.owner = owner;
-        }
-
-        public Object getTileBySpecString(String spec) {
-            try {
-                for (Object tile : owner.getTiles()) {
-                    Object s = HiosEntry.call(tile, "getTileSpec");
-                    if (spec.equals(s)) return tile;
-                }
-            } catch (Throwable t) {
-                HiosEntry.log("getTileBySpecString " + spec + ": " + t);
-            }
-            return owner.createTile(spec);
-        }
-    }
-}
+            if (v in
