@@ -225,18 +225,25 @@ public class HiosEntry implements IXposedHookLoadPackage {
         XposedBridge.log(TAG + s);
     }
 
-    /** Calls the first non-bridge method with this name and argument count. */
+    /**
+     * Calls the first non-bridge method with this name and argument count.
+     * Public methods are tried first because they include interface default
+     * methods (getCurrentQSTiles and friends live on the interface).
+     */
     static Object call(Object target, String name, Object... args) throws Exception {
+        java.util.ArrayList<Method> candidates = new java.util.ArrayList<Method>();
+        for (Method m : target.getClass().getMethods()) candidates.add(m);
         for (Class<?> c = target.getClass(); c != null; c = c.getSuperclass()) {
-            for (Method m : c.getDeclaredMethods()) {
-                if (!m.getName().equals(name) || m.getParameterTypes().length != args.length) continue;
-                if (m.isBridge() || m.isSynthetic()) continue;
-                m.setAccessible(true);
-                try {
-                    return m.invoke(target, args);
-                } catch (IllegalArgumentException wrongTypes) {
-                    // try the next overload
-                }
+            for (Method m : c.getDeclaredMethods()) candidates.add(m);
+        }
+        for (Method m : candidates) {
+            if (!m.getName().equals(name) || m.getParameterTypes().length != args.length) continue;
+            if (m.isBridge() || m.isSynthetic()) continue;
+            m.setAccessible(true);
+            try {
+                return m.invoke(target, args);
+            } catch (IllegalArgumentException wrongTypes) {
+                // try the next overload
             }
         }
         throw new NoSuchMethodException(target.getClass().getName() + "." + name);
@@ -323,6 +330,7 @@ final class HiosHost {
 
     private volatile Object real;
     private volatile ClassLoader loader;
+    private int lastCount = -1;
 
     void bind(Object realInteractor, ClassLoader cl) {
         real = realInteractor;
@@ -338,6 +346,17 @@ final class HiosHost {
             if (v instanceof Collection) out.addAll((Collection<?>) v);
         } catch (Throwable t) {
             HiosEntry.log("getTiles: " + t);
+        }
+        if (out.size() != lastCount) {
+            lastCount = out.size();
+            StringBuilder names = new StringBuilder();
+            for (Object tile : out) {
+                try {
+                    names.append(names.length() == 0 ? "" : ", ").append(HiosEntry.call(tile, "getTileSpec"));
+                } catch (Throwable ignored) {
+                }
+            }
+            HiosEntry.log("tiles now " + out.size() + ": " + names);
         }
         return out;
     }
@@ -444,5 +463,4 @@ final class HiosHost {
             return owner.createTile(spec);
         }
     }
-          }
-          
+}
