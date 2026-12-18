@@ -1,8 +1,7 @@
-name: Build APK
+name: Build ColorCC HiOS 16
 
 on:
   push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -11,50 +10,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Kalau ada LockClockWidget*.zip di repo, ekstrak dulu lalu build dari hasil ekstraknya.
-      # Kalau tidak ada, build langsung dari isi repo (proyek sudah diekstrak).
-      - name: Ekstrak ZIP proyek
+      - name: Ekstrak zip sumber
         run: |
-          ZIP=$(find . -maxdepth 2 -iname 'LockClockWidget*.zip' | head -1)
-          if [ -n "$ZIP" ]; then
-            echo "Mengekstrak: $ZIP"
-            rm -rf _src && mkdir -p _src
-            unzip -q "$ZIP" -d _src
-            SETTINGS=$(find _src -maxdepth 3 -name settings.gradle.kts | head -1)
-            if [ -z "$SETTINGS" ]; then
-              echo "settings.gradle.kts tidak ditemukan di dalam ZIP"; exit 1
-            fi
-            PROJ=$(dirname "$SETTINGS")
-          else
-            PROJ=.
-          fi
-          echo "Folder proyek: $PROJ"
-          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
-
-      - name: Cek file font ada
-        working-directory: ${{ env.PROJ }}
-        run: test -f app/src/main/assets/fonts/Transsion-Infinix.ttf
+          ZIP=$(ls ColorCC-HiOS16*.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP" ]; then ZIP=$(ls *.zip | head -n 1); fi
+          echo "Memakai: $ZIP"
+          mkdir -p src
+          unzip -o "$ZIP" -d src
+          ls -la src
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      - name: Terima lisensi SDK (SDK sudah ada di runner)
-        run: yes | "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager --licenses > /dev/null || true
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-          build-root-directory: ${{ env.PROJ }}
 
-      - name: Build debug APK
-        working-directory: ${{ env.PROJ }}
-        run: gradle assembleDebug --no-daemon
+      - name: Build APK
+        working-directory: src
+        run: gradle assembleRelease --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LockClockWidget-debug
-          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+          name: ColorCC-HiOS16
+          path: src/app/build/outputs/apk/release/*.apk
           
